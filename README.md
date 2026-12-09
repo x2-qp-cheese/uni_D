@@ -1,43 +1,33 @@
-# uni_D
+# Uni-D
 
-Uni-D 배터리 열폭주 1~6단계 분류를 위한 **v21 학습·추론 코드와 최종 학습 모델**입니다. 수치 CatBoost와 독립 이미지 시계열 모델을 각각 학습한 뒤, 6단계 확률을 75% / 25%로 결합합니다.
+배터리 실험의 센서 로그와 이미지로 열폭주 단계(1~6)를 분류합니다. v21 학습 코드와 추론에 쓰는 모델을 올려뒀습니다. 대회 데이터는 별도로 필요합니다.
 
-대회 데이터와 이미지, 행별 예측, 실험 ID가 들어 있는 분할 파일, 특징 캐시는 포함하지 않습니다. 데이터는 사용자가 별도로 준비합니다.
+## 모델
 
-## 모델 구성
+같은 실험에서 나온 행을 무작위로 나누면 앞뒤 측정값이 학습과 검증에 각각 들어갈 수 있습니다. 그래서 실험 하나를 통째로 묶어 3-fold로 나눴습니다. 대회에서 따로 제공한 Validation은 최종 점수를 낼 때만 썼습니다. [데이터 분할](data.py#L245)
 
-| 부분 | 구성 |
-|---|---|
-| 수치 모델 | 인과적 수치 특징 77개, CatBoost 라우터 `1 / (2,3) / (4,5,6)` 및 두 단계 전문가 |
-| 이미지 특징 | 고정 ImageNet ResNet18, 전체 화면 및 중앙 75% 영역의 512차원 특징 각각 추출 |
-| 이미지 분류 | 현재로부터 120, 90, 60, 45, 30, 20, 10, 0초 기준의 과거 영상 특징을 사용하는 TCN |
-| 최종 확률 | `0.75 * numeric_probability + 0.25 * image_probability` |
+수치 모델은 전압·온도·압력 등의 현재값에 직전 변화율과 최근 15초·60초 통계를 붙였습니다. 예를 들어 온도는 지금 몇 도인지와 최근 얼마나 빠르게 올라갔는지를 같이 넣었습니다. 총 77개 특징으로 CatBoost를 학습했습니다. 먼저 `1 / (2,3) / (4,5,6)` 그룹으로 나눈 뒤 그룹 안의 단계를 구분합니다. [특징 코드](features.py#L185) · [CatBoost](numeric.py#L22)
 
-중앙 영역은 고정 crop입니다. RGB를 실제 픽셀 온도로 복원하지 않습니다. 이력에는 같은 실험의 현재·과거 관측만 사용하며 실험 ID와 정답 label을 모델 특징에서 제외합니다. 누락된 과거 프레임은 관측 가능 여부와 실제 경과 시간으로 처리합니다.
+이미지는 전체와 중앙 영역을 ResNet18에 넣어 특징을 뽑았습니다. 현재부터 120초 전까지 8개 시점을 잡고, 각 시점까지 같은 실험에서 찍은 가장 최근 프레임을 골라 TCN에 넣었습니다. 수치와 이미지 모델은 따로 학습했고, 마지막에 확률만 75:25로 섞었습니다. [이미지 특징](image_features.py#L91) · [시계열 모델](image_model.py#L37)
 
-## 학습된 모델로 추론
+## 결과
 
-기존 CatBoost·PyTorch·TorchVision 환경이 있으면 그대로 사용합니다. 새 환경의 의존성 목록은 `requirements.txt`에 있습니다. GPU에서는 해당 장치를 지원하는 PyTorch·TorchVision 조합을 사용하세요.
+이미지에 찍힌 내용이 실제로 도움이 되는지 보려고 같은 모델에 검정 이미지도 넣어봤습니다. 현재·과거 프레임의 픽셀만 검정으로 바꿨고, 촬영 시점과 `thermal_t` 같은 센서값은 그대로 뒀습니다. 네 조건 모두 같은 행에서 비교했습니다. [비교 코드](train.py#L78)
 
-```bash
-git clone https://github.com/x2-qp-cheese/uni_D.git
-cd uni_D
-D=/path/to/battery_data_light
-mkdir -p runs/v21_inference
+| 입력 | Train OOF | 별도 Validation |
+| --- | ---: | ---: |
+| 수치 | **0.898119** | **0.773851** |
+| 이미지 | 0.730754 | 0.658387 |
+| 수치 + 실제 이미지 | 0.894451 | 0.770463 |
+| 수치 + 검정 이미지 | 0.897431 | 0.773815 |
 
-python -u test.py \
-  --data_dir "$D" \
-  --model_dir models/v21 \
-  --output runs/v21_inference/submission.csv \
-  --sample_submission "$D/sample_submission.csv" \
-  --image_device cuda:0 --encoder_batch_size 64 --jobs 4
-```
+6단계 Macro F1. Train OOF는 33,522행(78개 실험), 별도 Validation은 10,200행(19개 실험)입니다.
 
-CPU 추론에는 `--image_device cpu`를 사용합니다. 저장 모델에는 encoder 가중치도 있어 추론 시 ImageNet 가중치를 새로 다운로드하지 않습니다. 모델 파일의 무결성은 `models/v21/bundle.json`의 SHA256으로 확인합니다.
+이 설정에선 실제 이미지를 섞었을 때 검정 이미지를 섞었을 때보다 점수가 낮았고, 수치만 썼을 때가 가장 높았습니다. v21 모델을 그대로 올린 건 이 비교를 다시 돌려볼 수 있게 하기 위해서입니다.
 
-최종 추론에 필요한 파일은 `models/v21/`의 `router.cbm`, `pair23.cbm`, `late456.cbm`, `image_head.joblib`, `encoder.joblib`, `bundle.json`입니다. 가장 큰 파일은 약 41.7MB이며 개별 파일이 모두 100MB 미만입니다. 중간 checkpoint와 특징 캐시는 배포하지 않습니다.
+## 실행
 
-## 데이터 구조
+의존성은 [requirements.txt](requirements.txt)에 있습니다. `D`에 대회 데이터 경로를 넣고 저장소 루트에서 실행합니다.
 
 ```text
 battery_data_light/
@@ -50,15 +40,25 @@ battery_data_light/
   sample_submission.csv
 ```
 
-CSV의 `image_path`로 이미지 위치를 찾습니다. 다른 위치에는 `--train_csv`, `--validation_csv`, `--test_csv`, `--image_root`를 사용할 수 있습니다. 원본 CSV 전체를 넣어 단계 선택 전에 수치·영상 이력을 구성합니다.
-
-기본 설정은 이미지 누락·0바이트·손상 시 중단합니다. 불완전한 데이터로 진행하는 경우에만 `--allow_partial_images`를 명시하세요. 내용이 있는 손상 이미지는 이 옵션에서도 중단합니다. 부분 이미지 추론에서 현재 이미지가 없는 행은 수치 단독 확률로 처리합니다.
-
-## 다시 학습하기
+### 추론
 
 ```bash
-tmux new -s uni_d_v21
-# 사용하는 가상환경을 활성화한 상태에서 실행
+D=/path/to/battery_data_light
+mkdir -p runs/v21_inference
+
+python -u test.py \
+  --data_dir "$D" \
+  --model_dir models/v21 \
+  --output runs/v21_inference/submission.csv \
+  --sample_submission "$D/sample_submission.csv" \
+  --image_device cuda:0 --encoder_batch_size 64 --jobs 4
+```
+
+CPU라면 `--image_device cpu`로 바꿉니다. `models/v21`에 ResNet18 가중치도 들어 있습니다. 읽을 수 있는 이미지만 써야 하는 경우 `--allow_partial_images`를 켜면 현재 이미지가 누락된 행은 수치 모델로 처리합니다. 손상된 이미지는 먼저 확인해야 합니다.
+
+### 학습
+
+```bash
 D=/path/to/battery_data_light
 mkdir -p runs/v21_main
 set -o pipefail
@@ -74,35 +74,6 @@ python -u train.py \
   2>&1 | tee runs/v21_main/train.log
 ```
 
-기본 실행은 Train 실험 단위 3-fold 검증과 전체 Train 최종 학습을 수행합니다. 원래 Validation이 있으면 최종 모델을 별도로 평가하며 학습에 합치지 않습니다. 기본 예산은 CatBoost 3개와 이미지 head 1개를 각 fold 및 최종 단계에서 학습하는 총 16회 분류기 적합입니다. ResNet18은 고정합니다.
-
-`--stage cv`는 교차검증만, `--stage final`은 최종 학습과 외부 Validation 평가를 수행합니다. `--no_external_validation`으로 외부 평가를 생략할 수 있습니다. 학습 시 공개 ResNet18 가중치가 캐시에 없으면 다운로드하며, 오프라인 환경에는 `--weights_path /path/to/resnet18-f37072fd.pth`를 사용합니다.
-
-실험 ID가 들어 있는 기존 분할 파일은 공개 저장소에서 제외했습니다. 기본 실행은 Train 안에서 라벨·조건 균형을 고려한 실험 분할을 생성합니다. 기존 비공개 분할을 사용하려면 `--split_manifest /private/path/split_manifest.json`을 지정하세요. 기존 실행 재개에는 당시 코드·설정·분할 파일을 그대로 유지해야 합니다.
-
-`--gpu_ram_part`는 CatBoost에 적용합니다. PyTorch 경로의 메모리는 encoder·image 배치 크기로 조절합니다. 데이터나 저장된 설정을 바꾼 비교는 새로운 output_dir에서 실행합니다.
-
-## 확인된 성능과 한계
-
-전체 데이터 실행의 6단계 macro F1입니다.
-
-| 구성 | Train 33,522행, 78실험의 OOF | 별도 Validation 10,200행, 19실험 |
-|---|---:|---:|
-| 수치 단독 | 0.898119 | 0.773851 |
-| 이미지 단독 | 0.730754 | 0.658387 |
-| 정상 이미지 결합 | 0.894451 | 0.770463 |
-| 검정 이미지 결합 | 0.897431 | 0.773815 |
-
-현재 v21 고정 이미지 결합은 전체 데이터에서 수치 단독보다 낮았습니다. 검정 이미지 대조보다도 낮아 시각 내용의 일관된 성능 기여를 확인하지 못했습니다. 이 저장소는 해당 실험의 재현용 버전입니다. 앞선 개발 과정의 0.894573은 읽을 수 있던 이미지 8,172행의 OOF이며 위 전체 데이터 점수와 평가 행이 다릅니다.
-
-검정 이미지 대조는 현재와 모든 과거 영상의 내용을 검정 RGB로 바꿉니다. CSV의 `thermal_t` 등 수치 입력은 유지하므로 영상 픽셀 내용의 대조 실험입니다. Test 정답은 포함하지 않으며 로컬에서 Test F1을 계산하지 않습니다.
-
-`cv/comparison.csv`, `cv/report.json`, `external_validation/report.json`에 실행별 점수를 저장합니다. 행별 예측과 로그는 로컬 `runs/` 아래에 생성되며 Git에서 제외합니다.
-
-## 저장소 업로드 규칙
-
-- Public 저장소에 코드와 검토된 최종 추론 모델만 포함합니다.
-- `.gitignore`에서 `data/`, `runs/`, CSV·이미지·캐시·중간 checkpoint와 비밀 파일을 제외합니다.
-- 100MB 이상인 파일은 이 저장소에 포함하지 않습니다. 현재 배포 가중치는 모두 그보다 작습니다.
-- GitHub 토큰은 저장소와 서버 파일에 저장하지 않습니다.
-- Git 사용자 설정은 저장소에서 `git config user.name ...`, `git config user.email ...`로 설정하고 `--global`을 사용하지 않습니다.
+- `--stage cv`는 교차검증, `--stage final`은 전체 Train 학습과 별도 Validation 평가만 실행합니다.
+- 공개 코드에서는 실험 분할을 새로 생성합니다. 이전 실행의 분할이 있으면 `--split_manifest`로 지정할 수 있습니다. 같은 설정으로 이어서 실행할 때 `--resume`을 씁니다.
+- 결과는 출력 폴더의 `cv/comparison.csv`와 `external_validation/report.json`에 저장됩니다.
